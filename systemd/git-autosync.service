@@ -1,0 +1,6 @@
+[Unit]
+Description=Synchronize git repos with sync.auto=true
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/git-autosync

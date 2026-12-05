@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# git-autosync — synchronizes only repositories where sync.auto=true
+# Optional per-repo setting: sync.autoCommit=true
+#   -> stage all changes, commit automatically, then pull/push
+
+# Directories to search for repositories:
+SEARCH_DIRS=("$HOME/git" "$HOME/src" "$HOME/work")
+LOG="$HOME/.local/state/git-autosync.log"
+
+mkdir -p "$(dirname "$LOG")"
+exec 9>"$XDG_RUNTIME_DIR/git-autosync.lock" 2>/dev/null || exec 9>/tmp/git-autosync.lock
+flock -n 9 || exit 0 # another run is already in progress
+
+log() { echo "[$(date '+%F %T')] $*" >>"$LOG"; }
+
+# --- collector for notification problems ---
+declare -a PROBLEMS=()
+
+notify_problems() {
+	local n=${#PROBLEMS[@]}
+	[ "$n" -eq 0 ] && return 0
+
+	local summary body action=""
+	if [ "$n" -eq 1 ]; then
+		summary="git-autosync: needs your attention"
+		body="${PROBLEMS[0]}"
+	else
+		summary="git-autosync: $n issue(s) found"
+		body="$(printf '%s\n' "${PROBLEMS[@]}" | head -n 5)"
+		[ "$n" -gt 5 ] && body+=$'\n…and '$((n - 5))' more'
+	fi
+
+	# clicking the notification opens the log
+	if command -v xdg-open &>/dev/null; then
+		action="-A default=Open log -A xdg-open=$LOG"
+	fi
+
+	if command -v notify-send &>/dev/null; then
+		# shellcheck disable=SC2086
+		notify-send -u normal -t 15000 $action "$summary" "$body" 2>>"$LOG" ||
+			log "failed to send notification"
+	else
+		log "notify-send not found — problems logged only: $summary"
+	fi
+}
+
+for dir in "${SEARCH_DIRS[@]}"; do
+	[ -d "$dir" ] || continue
+	find "$dir" -name .git -type d \( -path '*/node_modules/*' -prune -o -print \) 2>/dev/null | while read -r gitdir; do
+		repo="$(dirname "$gitdir")"
+		cd "$repo" || continue
+		# explicit opt-in: only repos with sync.auto=true are touched
+		[ "$(git config --local sync.auto 2>/dev/null)" = "true" ] || continue
+
+		name="$(basename "$repo")"
+		branch="$(git rev-parse --abbrev-ref HEAD)"
+
+		# no commits yet (empty repo) — nothing to sync
+		git rev-parse --verify --quiet HEAD &>/dev/null || continue
+
+		autocommit="$(git config --local sync.autoCommit 2>/dev/null)"
+
+		# --- phase 0: uncommitted changes ---
+		if [ -n "$(git status --porcelain)" ]; then
+			if [ "$autocommit" = "true" ]; then
+				git add -A
+				if git commit -m "autosync $(date '+%F %T')" >>"$LOG" 2>&1; then
+					log "$repo: auto-committed changes"
+				else
+					log "$repo: commit failed"
+					PROBLEMS+=("$name: commit failed (see log)")
+					continue
+				fi
+			else
+				log "$repo: uncommitted changes found, skipping"
+				PROBLEMS+=("$name: uncommitted changes (enable sync.autoCommit)")
+				continue
+			fi
+		fi
+
+		remotes="$(git remote)"
+		[ -z "$remotes" ] && continue
+
+		diverged=""
+
+		# --- phase 1: pull from every remote ---
+		while read -r r; do
+			# a remote can be excluded from syncing explicitly
+			[ "$(git config --local "remote.$r.syncAuto" 2>/dev/null)" = "false" ] && continue
+
+			if ! git fetch --quiet "$r" 2>>"$LOG"; then
+				log "$repo: failed to fetch from $r"
+				PROBLEMS+=("$name: remote $r unreachable")
+				diverged="$diverged $r"
+				continue
+			fi
+
+			remote_ref="refs/remotes/$r/$branch"
+			git rev-parse --verify --quiet "$remote_ref" &>/dev/null || continue
+
+			# remote is ahead? then fast-forward
+			if ! git merge-base --is-ancestor "$remote_ref" HEAD; then
+				if git merge --ff-only --quiet "$remote_ref" 2>>"$LOG"; then
+					log "$repo: pulled from $r ($branch)"
+				elif [ "$autocommit" = "true" ]; then
+					# histories diverged: try rebase (safe for already-pushed commits)
+					if git rebase "$remote_ref" >>"$LOG" 2>&1; then
+						log "$repo: rebased on $r/$branch"
+					else
+						git rebase --abort 2>>"$LOG"
+						log "$repo: rebase conflict — manual resolution required"
+						PROBLEMS+=("$name ($branch): rebase conflict with $r")
+						diverged="$diverged $r"
+					fi
+				else
+					log "$repo: diverged from $r — manual merge/rebase needed"
+					PROBLEMS+=("$name ($branch): diverged from $r")
+					diverged="$diverged $r"
+				fi
+			fi
+		done <<<"$remotes"
+
+		# do not push while diverged — do not make it worse
+		[ -n "$diverged" ] && continue
+
+		# --- phase 2: push to all remotes ---
+		while read -r r; do
+			[ "$(git config --local "remote.$r.syncAuto" 2>/dev/null)" = "false" ] && continue
+
+			if ! git push --quiet "$r" "$branch" 2>>"$LOG"; then
+				log "$repo: push to $r failed"
+				PROBLEMS+=("$name: push to $r failed (check access/rights)")
+			fi
+		done <<<"$remotes"
+	done
+done
+
+notify_problems

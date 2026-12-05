@@ -1,0 +1,11 @@
+[Unit]
+Description=Run git-autosync hourly with random delay
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=20min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
