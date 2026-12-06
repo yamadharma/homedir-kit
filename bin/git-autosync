@@ -5,13 +5,32 @@
 
 # Directories to search for repositories:
 SEARCH_DIRS=("$HOME/git" "$HOME/src" "$HOME/work")
-LOG="$HOME/.local/state/git-autosync.log"
 
-mkdir -p "$(dirname "$LOG")"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/git-autosync"
+LOG_DIR="$STATE_DIR"
+LOG_KEEP_DAYS=7                    # сколько дней хранить
+LOG_MAX_BYTES=$((5 * 1024 * 1024)) # и потолок на текущий файл — 5 МБ
+
+mkdir -m 700 -p "$LOG_DIR"
+
+LOG="$LOG_DIR/git-autosync-$(date +%F).log"
+
 exec 9>"$XDG_RUNTIME_DIR/git-autosync.lock" 2>/dev/null || exec 9>/tmp/git-autosync.lock
 flock -n 9 || exit 0 # another run is already in progress
 
-log() { echo "[$(date '+%F %T')] $*" >>"$LOG"; }
+# Rotate log
+find "$LOG_DIR" -type f -name 'git-autosync-*.log' -mtime "+$LOG_KEEP_DAYS" -delete
+
+# --- защита от разрастания текущего файла ---
+# (если за день прошло слишком много прогонов с ошибками)
+if [[ -f "$LOG" && $(stat -c%s "$LOG") -gt "$LOG_MAX_BYTES" ]]; then
+	tail -n 500 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+
+# --- функция логирования ---
+log() {
+	printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
+}
 
 # --- collector for notification problems ---
 declare -a PROBLEMS=()
